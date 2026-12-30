@@ -51,6 +51,15 @@ static void smoke(){
     ui.toggleSample();
     capture(ui,r,L"preview.png");
     assert(ui.calendar.known==364 && ui.fireOn());
+    for(int id : {Cell+18,Cell+105,Cell+106,Cell+325,0}){
+        int old=ui.hover;ui.hover=id;
+        r.updateDays(ui,old);
+        r.updateCounters(ui);
+    }
+    check(r.device->WaitForCommitCompletion());
+    ui.pinCell(Cell+25);ui.hover=0;
+    assert(ui.selected()==Cell+25);
+    ui.pinCell(Cell+25);assert(ui.selected()==0);
     ui.mode=Weekly;ui.hover=Cell+22;
     capture(ui,r,L"weekly.png");
     ui.mode=Total;

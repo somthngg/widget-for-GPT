@@ -52,10 +52,12 @@ struct Renderer {
         check(target->SetRoot(root.Get()));
     }
     template<class Fn>
-    void paint(IDCompositionSurface* surface,Rect bounds,Fn draw) {
+    void paint(IDCompositionSurface* surface,Rect bounds,Fn draw,bool partial=false) {
+        RECT dirty{LONG(std::floor(scale*bounds.left)),LONG(std::floor(scale*bounds.top)),
+                   LONG(std::ceil(scale*bounds.right)),LONG(std::ceil(scale*bounds.bottom))};
         POINT origin{};
         ComPtr<IDXGISurface> buf;
-        check(surface->BeginDraw(nullptr,__uuidof(IDXGISurface),reinterpret_cast<void**>(buf.GetAddressOf()),&origin));
+        check(surface->BeginDraw(partial?&dirty:nullptr,__uuidof(IDXGISurface),reinterpret_cast<void**>(buf.GetAddressOf()),&origin));
         try{
             ComPtr<ID2D1RenderTarget> rt;
             auto props=RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
@@ -63,6 +65,10 @@ struct Renderer {
             check(factory->CreateDxgiSurfaceRenderTarget(buf.Get(),&props,&rt));
             Paint p(rt.Get(),fonts);
             rt->BeginDraw();
+            if(partial){
+                origin.x-=dirty.left;origin.y-=dirty.top;
+                bounds=RectF(dirty.left/scale,dirty.top/scale,dirty.right/scale,dirty.bottom/scale);
+            }
             rt->SetTransform(Matrix3x2F::Translation(origin.x/scale,origin.y/scale));
             rt->PushAxisAlignedClip(bounds,D2D1_ANTIALIAS_MODE_ALIASED);
             rt->Clear(col(0,0));
@@ -72,6 +78,34 @@ struct Renderer {
         }catch(...){surface->EndDraw();throw;}
         buf.Reset();
         check(surface->EndDraw());
+    }
+    // Redraw just the moving ring area or the selected dates and detail line.
+    // A one-cell halo covers fractional DPI rounding at dirty-rectangle edges.
+    void updateCounters(Panel& ui){
+        paint(panelLayer.Get(),RectF(20,57,774,141),[&](Paint& p){
+            glass.draw(p,ui);ui.counters(p);
+        },true);
+        check(device->Commit());
+    }
+    void updateDays(Panel& ui,int previous){
+        int columns=ui.calendar.columns;
+        float step=(W-2*pad)/columns;
+        for(int id:{previous,ui.hover}){
+            int index=id-Cell;
+            if(index<0||index>=columns*7)continue;
+            int x=index/7,y=index%7;
+            float left=pad+x*step-1.25f,top=gridY+13.9f*y-1.25f;
+            paint(panelLayer.Get(),RectF(left,top,left+step,top+13.9f),[&](Paint& p){
+                glass.draw(p,ui);
+                for(int a=std::max(0,x-1);a<=std::min(columns-1,x+1);a++)
+                    for(int b=std::max(0,y-1);b<=std::min(6,y+1);b++)
+                        ui.day(p,a*7+b,false);
+            },true);
+        }
+        auto count=ui.areas.size();
+        paint(panelLayer.Get(),RectF(22,337,583,373),[&](Paint& p){glass.draw(p,ui);ui.footer(p);},true);
+        ui.areas.resize(count);
+        check(device->Commit());
     }
     void transition(){
         ComPtr<IDCompositionAnimation> a;

@@ -18,7 +18,7 @@ struct Panel {
     PulseData source=empty(Connecting),demo=empty(Live);
     Calendar calendar;
     std::vector<Area> areas;
-    int hover=0,pressed=0,year=0,mode=Daily,today=0;
+    int hover=0,pressed=0,pinned=0,year=0,mode=Daily,today=0;
     int autoColor=preset[0];
     int64_t now=0;
     bool sample=false, appOpen=false, reduce=false, savingPower=false;
@@ -32,7 +32,7 @@ struct Panel {
     bool fireOn()const{
         auto& d=data();
         if(d.streak<=0)return false;
-        return d.count==0||d.days[d.count-1].date!=today||d.days[d.count-1].tokens>0;
+        return d.count==0||(d.days[d.count-1].date==today&&d.days[d.count-1].tokens>0);
     }
     bool animate()const{return options.motion&&!reduce&&!savingPower&&!highContrast;}
     Color accent(float alpha=1)const{
@@ -50,13 +50,17 @@ struct Panel {
         }
     }
     void rebuild(){
+        if(year!=calendar.yearNumber||!snapshot()){
+            pinned=0;
+            if(hover>=Cell)hover=0;
+        }
         if(year>today/10000||!year)year=today/10000;
         calendar.build(data(),year,today);
     }
     void toggleSample(){
         sample=!sample;
         if(sample)demo=preview(today,now);
-        year=today/10000;hover=pressed=0;mode=Daily;rebuild();
+        year=today/10000;pinned=hover=pressed=0;mode=Daily;rebuild();
     }
     void accept(const PulseData& next){
         refreshing=false;
@@ -69,8 +73,14 @@ struct Panel {
         if(!sample)rebuild();
     }
     void forget(){
-        if(stale()||(!source.updated&&source.count))source=empty(source.state);
+        if(source.state!=Live&&source.state!=Incomplete)source=empty(source.state);
         rebuild();
+    }
+    int selected()const{return pinned>=Cell?pinned:hover;}
+    void pinCell(int id){
+        if(id>=Cell&&id<Cell+calendar.columns*(mode==Weekly?1:7))
+            pinned=pinned==id?0:id;
+        else pinned=0;
     }
     void hit(int id,Rect r){areas.push_back({id,r});}
     int pick(float x,float y)const{
@@ -94,8 +104,8 @@ struct Panel {
         if(id==Hide)p.line(x-6,y,x+6,y,c,1.7);
         else if(id==Refresh){
             p.arc(x,y,6.4f,.79f,c,1.65f);
-            p.line(x-8.8f,y-2.8f,x-6.1f,y+1.6f,c);
-            p.line(x-6.1f,y+1.6f,x-2.4f,y-1.6f,c);
+            p.line(x-9.4f,y+2.6f,x-6.4f,y-1.6f,c);
+            p.line(x-6.4f,y-1.6f,x-2.6f,y+1.6f,c);
         }else if(id==Preferences){
             for(int i:{-1,1}){
                 float a=x+3*i,b=y-3.5f*i;
@@ -127,8 +137,9 @@ struct Panel {
     }
     wstring message()const{
         if(sample)return L"Sample data only. Your connected account is unchanged.";
+        if(source.state==Live)return options.port?L"Connected to Codex on this PC via the selected local port.":L"Connected to Codex on this PC via the local socket.";
         switch(source.state){
-        case Waiting:return appOpen?L"Codex is open, but no local socket is available.":L"Waiting for a running Codex app server with a local connection.";
+        case Waiting:return appOpen?L"Codex is open, but no local socket is available.":L"Waiting for a local Codex connection. Pulse will retry automatically.";
         case Connecting:return L"Checking the local Codex connection…";
         case WrongLogin:return L"Select a ChatGPT account in Codex to view plan usage.";
         case SignedOut:return L"Sign in to ChatGPT in Codex. Pulse will reconnect automatically.";
@@ -209,6 +220,17 @@ struct Panel {
         c.a=stale()?.67f:.99f;
         return c;
     }
+    void day(Paint& p,int i,bool interactive) {
+        const auto& d=calendar.cells[i];
+        if(!d.date)return;
+        float step=(W-pad*2)/calendar.columns;
+        float x=pad+step*(i/7),y=gridY+13.9f*(i%7),sz=step-2.55f;
+        bool focus=i==selected()-Cell;
+        Color edge=i==calendar.todayIndex?accent(.86f):col(paper,0);
+        if(focus)edge=col(paper);
+        p.box(RectF(x,y,x+sz,y+sz),3.35f,tone(d.tokens,calendar.peak,d.date>today),edge,focus?1.7f:1.1f);
+        if(interactive&&d.date<=today&&calendar.known)hit(Cell+i,RectF(x-1,y-1,x+sz+1,y+sz+1));
+    }
     void activity(Paint& p){
         auto& cal=calendar;
         p.text(L"Token activity",pad,181,137,17,col(paper),600);
@@ -231,19 +253,9 @@ struct Panel {
         float step=(W-pad*2)/cal.columns;
         float sz=step-2.55f;
         constexpr float bottom=gridY+95;
-        int selected=hover-Cell;
+        int selected=this->selected()-Cell;
         if(mode==Daily){
-            for(int i=0;i<cal.columns*7;i++){
-                auto& d=cal.cells[i];
-                if(!d.date)continue;
-                float x=pad+step*(i/7),y=gridY+13.9f*(i%7);
-                bool focus=i==selected;
-                Rect r=RectF(x,y,x+sz,y+sz);
-                Color edge=i==cal.todayIndex?accent(.86f):col(paper,0);
-                if(focus)edge=col(paper);
-                p.box(r,3.35f,tone(d.tokens,cal.peak,d.date>today),edge,focus?1.7f:1.1f);
-                if(d.date<=today&&cal.known)hit(Cell+i,RectF(x-1,y-1,x+sz+1,y+sz+1));
-            }
+            for(int i=0;i<cal.columns*7;i++)day(p,i,true);
         }else if(mode==Weekly){
             for(int i=0;i<cal.columns;i++){
                 auto& w=cal.weeks[i];
@@ -284,12 +296,12 @@ struct Panel {
     }
     void footer(Paint& p){
         const auto& c=calendar;
-        int i=hover-Cell;
+        int i=this->selected()-Cell;
         bool selected=i>=0&&i<c.columns*(mode==Weekly?1:7);
         wstring s;
         if(mode==Weekly&&selected){
             const auto& w=c.weeks[i];
-            s=label(w.first)+L" – "+label(w.last)+L"    ";
+            if(w.first&&w.last)s=label(w.first)+L" – "+label(w.last)+L"    ";
             s+=w.known?exact(w.sum)+L" tokens  ·  "+to_wstring(w.known)+L" days reported":L"No data";
         }else if(selected){
             const auto& d=c.cells[i];
@@ -311,6 +323,7 @@ struct Panel {
                 s=L"Today   "+compact(c.cells[c.todayIndex].tokens)+L" tokens";
             else s=to_wstring(c.known)+L" days reported";
         }else s=message();
+        if(pinned>=Cell)s=L"Pinned   ·   "+s;
         p.text(s,26,354,553,12.5,col(muted));
         if(!sample&&source.state!=Live){
             button(p,Connection,RectF(591,340,694,371),L"Connection");

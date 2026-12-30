@@ -10,6 +10,19 @@ std::atomic<HWND> destination{};
 std::mutex inbox;
 PulseData pending;
 uint64_t generation=0;
+uint32_t epoch=0;
+bool clearBeforeDelivery=false;
+void activate(int settings){
+    // Invalidate queued snapshots before switching endpoints or hiding.
+    uint32_t current;
+    {
+        std::lock_guard lock(inbox);
+        current=++epoch;
+        pending=empty(Connecting);
+        clearBeforeDelivery=false;
+    }
+    goActivate(settings,current);
+}
 
 // No usage or account fields are persisted.
 int readSetting(const wchar_t* name,int fallback) {
@@ -69,7 +82,7 @@ struct App {
     Panel ui;
     float scale=1;
     bool running=false,locked=false,screenOn=true,sleeping=false,trayAdded=false;
-    bool track=false,closing=false;
+    bool track=false,closing=false,taskbarFallback=false;
     UINT taskbarCreated=RegisterWindowMessageW(L"TaskbarCreated");
     HPOWERNOTIFY display=nullptr;
     HICON icon=nullptr;
@@ -152,6 +165,17 @@ struct App {
             }
         }
     }
+    void hover(int next){
+        int prev=ui.hover;
+        if(prev==next)return;
+        ui.hover=next;
+        if(ui.pinned&&(prev==None||prev>=Cell)&&(next==None||next>=Cell))return;
+        if(running&&r.device&&ui.page==Panel::Home&&ui.mode==Daily&&
+           (prev==None||prev>=Cell)&&(next==None||next>=Cell)){
+            try{r.updateDays(ui,prev);return;}catch(HRESULT){r.close();}
+        }
+        redraw();
+    }
     void schedule(){
         auto ms=duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
         SetTimer(wnd,ClockTimer,UINT(60005-ms%60000),nullptr);
@@ -161,7 +185,7 @@ struct App {
         int next=enabled?ui.options.port+(ui.savingPower?65536:0):-1;
         if(next!=config){
             config=next;
-            goActivate(next);
+            activate(next);
         }
         if(enabled==running)return;
         running=enabled;
@@ -171,13 +195,13 @@ struct App {
             ui.refreshing=false;ui.entry=1;track=false;
             r.pause();
             if(ui.source.updated)ui.accept(empty(Disconnected));
-            if(!IsWindowVisible(wnd))r.close();
+            if(!IsWindowVisible(wnd)||IsIconic(wnd))r.close();
         }else{
             ui.clock();system();schedule();redraw(true);
         }
     }
     void restore(){
-        if(!IsWindowVisible(wnd))ShowWindow(wnd,SW_SHOWNORMAL);
+        if(IsIconic(wnd)||!IsWindowVisible(wnd))ShowWindow(wnd,SW_RESTORE);
         SetForegroundWindow(wnd);
         power();
     }
@@ -209,6 +233,7 @@ struct App {
         auto& o=ui.options;
         bool ignite=false;
         if(id>=Cell)return;
+        if(id!=Refresh&&id!=Retry)ui.pinned=None;
         switch(id){
         case Refresh:case Retry:
             if(!ui.refreshing){
@@ -223,8 +248,19 @@ struct App {
         case Done:ui.page=Panel::Home;break;
         case Hide:
             if(!trayAdded)tray(true);
-            if(trayAdded){ShowWindow(wnd,SW_HIDE);power();}
-            else MessageBoxW(wnd,L"The system tray is unavailable.",L"Pulse",MB_OK);
+            if(trayAdded)ShowWindow(wnd,SW_HIDE);
+            else{
+                // Explorer may be unavailable, or tray icons disabled by policy.
+                // Keep a taskbar button so this window can always be restored.
+                if(!taskbarFallback){
+                    taskbarFallback=true;
+                    ShowWindow(wnd,SW_HIDE);
+                    LONG_PTR styles=GetWindowLongPtrW(wnd,GWL_EXSTYLE);
+                    SetWindowLongPtrW(wnd,GWL_EXSTYLE,(styles&~WS_EX_TOOLWINDOW)|WS_EX_APPWINDOW);
+                }
+                ShowWindow(wnd,SW_SHOWMINNOACTIVE);
+            }
+            power();
             return;
         case Quit:PostMessageW(wnd,WM_CLOSE,0,0);return;
         case PreviousYear:case NextYear:
@@ -268,6 +304,7 @@ struct App {
         if(key==VK_ESCAPE){
             if(ui.page==Panel::Connect&&ui.portFocus){ui.portFocus=false;ui.portText=ui.options.port?to_wstring(ui.options.port):L"";redraw();}
             else if(ui.page!=Panel::Home)action(Done);
+            else if(ui.pinned){ui.pinCell(0);redraw();}
             else if(ui.sample)action(ToggleSample);
             else action(Hide);
         }else if(key==VK_F5)action(Refresh);
@@ -281,16 +318,20 @@ struct App {
         else if(key==VK_OEM_COMMA&&(GetKeyState(VK_CONTROL)&0x8000))action(Preferences);
     }
     void incoming(){
-        PulseData update;
+        PulseData update;bool clear;
         {
             std::lock_guard lock(inbox);
             if(lastGeneration==generation||!running)return;
             lastGeneration=generation;update=pending;
+            clear=clearBeforeDelivery;clearBeforeDelivery=false;
         }
+        if(clear)ui.accept(empty(Connecting));
         KillTimer(wnd,BusyTimer);
         auto before=ui.source.state;
         bool first=!ui.snapshot();
+        bool previouslyOpen=ui.appOpen;
         if(update.state==Waiting)ui.appOpen=codexVisible();
+        if(!clear&&before==update.state&&!update.updated&&!ui.refreshing&&ui.appOpen==previouslyOpen)return;
         ui.clock();
         ui.accept(update);
         if(ui.sample&&ui.page==Panel::Home)return;
@@ -309,7 +350,10 @@ struct App {
             if(!ui.animate())t=1;
             ui.entry=1-(1-t)*(1-t)*(1-t);
             if(t>=1)KillTimer(wnd,EntryTimer);
-            redraw();break;
+            if(ui.page==Panel::Home&&r.device){
+                try{r.updateCounters(ui);}catch(HRESULT){r.close();redraw();}
+            }
+            break;
         }
         case BusyTimer:
             KillTimer(wnd,BusyTimer);ui.refreshing=false;redraw();break;
@@ -319,9 +363,16 @@ struct App {
     }
     LRESULT dispatch(UINT msg,WPARAM wp,LPARAM lp){
         float x=GET_X_LPARAM(lp)/scale,y=GET_Y_LPARAM(lp)/scale;
-        if(msg==taskbarCreated&&msg){tray(true);return 0;}
+        if(msg==taskbarCreated&&msg){
+            tray(true);
+            if(!trayAdded&&!IsWindowVisible(wnd))restore();
+            return 0;
+        }
         switch(msg){
         case WM_DATA:incoming();return 0;
+        case WM_SIZE:
+            if(!closing&&destination.load()&&taskbarFallback)power();
+            return 0;
         case WM_ERASEBKGND:return TRUE;
         case WM_PAINT:{PAINTSTRUCT ps;BeginPaint(wnd,&ps);EndPaint(wnd,&ps);return 0;}
         case WM_KEYDOWN:keyDown(wp);return 0;
@@ -333,7 +384,7 @@ struct App {
         case WM_SETCURSOR:
             if(LOWORD(lp)==HTCLIENT){
                 auto cur=ui.hover==PortField?IDC_IBEAM:ui.hover==Opacity?IDC_SIZEWE:
-                         ui.hover&&ui.hover<Cell?IDC_HAND:IDC_ARROW;
+                         ui.hover?IDC_HAND:IDC_ARROW;
                 SetCursor(LoadCursorW(nullptr,cur));return TRUE;
             }
             break;
@@ -343,13 +394,17 @@ struct App {
             }
             if(ui.pressed==Opacity){opacity(x);return 0;}
             int next=ui.pick(x,y);
-            if(next!=ui.hover){ui.hover=next;redraw();}
+            hover(next);
             return 0;
         }
         case WM_MOUSELEAVE:
-            track=false;if(ui.hover){ui.hover=0;redraw();}return 0;
+            track=false;hover(None);return 0;
         case WM_LBUTTONDOWN:{
             int h=ui.pick(x,y);
+            if(h>=Cell){
+                ui.pinCell(h);redraw();return 0;
+            }
+            if(!h&&ui.pinned){ui.pinCell(0);redraw();}
             if(!h&&y<55){
                 ReleaseCapture();SendMessageW(wnd,WM_NCLBUTTONDOWN,HTCAPTION,0);return 0;
             }
@@ -408,7 +463,7 @@ struct App {
             system();power();redraw();return TRUE;
         case WM_CLOSE:DestroyWindow(wnd);return 0;
         case WM_DESTROY:
-            closing=true;destination.store(nullptr);goActivate(-1);
+            closing=true;destination.store(nullptr);activate(-1);
             if(display)UnregisterPowerSettingNotification(display);
             WTSUnRegisterSessionNotification(wnd);
             r.close();if(trayAdded)tray(false);
@@ -460,9 +515,12 @@ struct App {
 };
 } // namespace pulse
 
-extern "C" void pulsePublish(PulseData *data){
+extern "C" void pulsePublish(PulseData *data,uint32_t requestEpoch){
     using namespace pulse;
     std::lock_guard lock(inbox);
+    if(requestEpoch!=epoch)return;
+    if(data->state==SignedOut||data->state==WrongLogin||data->state==Connecting)
+        clearBeforeDelivery=true;
     pending=*data;
     ++generation;
     if(HWND w=destination.load())PostMessageW(w,WM_DATA,0,0);

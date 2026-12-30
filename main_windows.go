@@ -26,17 +26,22 @@ func main() {
 	}
 }
 
-var modes = make(chan int, 1)
+type activation struct {
+	settings int
+	epoch    C.uint32_t
+}
+
+var modes = make(chan activation, 1)
 var refresh = make(chan struct{}, 1)
 
 //export goActivate
-func goActivate(config C.int) {
+func goActivate(config C.int, epoch C.uint32_t) {
 	// Only the Windows message thread writes to this mailbox.
 	select {
 	case <-modes:
 	default:
 	}
-	modes <- int(config)
+	modes <- activation{int(config), epoch}
 }
 
 //export goRefresh
@@ -49,10 +54,13 @@ func goRefresh() {
 
 func supervise() {
 	var cancel context.CancelFunc
+	var epoch C.uint32_t
 	var messages chan codex.Update
 	for {
 		select {
-		case settings := <-modes:
+		case cfg := <-modes:
+			settings := cfg.settings
+			epoch = cfg.epoch
 			if cancel != nil {
 				cancel()
 				cancel = nil
@@ -66,7 +74,7 @@ func supervise() {
 			messages = make(chan codex.Update, 4)
 			go monitor(ctx, settings&65535, settings > 65535, messages)
 		case u := <-messages:
-			publish(u)
+			publish(u, epoch)
 		}
 	}
 }
@@ -122,7 +130,6 @@ func monitor(ctx context.Context, port int, slow bool, out chan<- codex.Update) 
 		case <-refresh:
 			timer.Stop()
 			delay = 3 * time.Second
-			signal(codex.Connecting)
 		case <-timer.C:
 			ceiling := time.Minute
 			if slow {
@@ -133,7 +140,7 @@ func monitor(ctx context.Context, port int, slow bool, out chan<- codex.Update) 
 	}
 }
 
-func publish(u codex.Update) {
+func publish(u codex.Update, epoch C.uint32_t) {
 	var v C.PulseData
 	v.state = C.int32_t(u.State)
 	s := u.Snapshot
@@ -156,5 +163,5 @@ func publish(u codex.Update) {
 		v.days[i].tokens = C.int64_t(d.Tokens)
 		v.count++
 	}
-	C.pulsePublish(&v)
+	C.pulsePublish(&v, epoch)
 }

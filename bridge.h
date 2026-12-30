@@ -29,9 +29,9 @@ typedef struct {
     PulseDay days[3660];
 } PulseData;
 
-void goActivate(int config);
+void goActivate(int config, uint32_t epoch);
 void goRefresh(void);
-void pulsePublish(PulseData *data);
+void pulsePublish(PulseData *data, uint32_t epoch);
 int pulseRun(void);
 
 #ifdef __cplusplus

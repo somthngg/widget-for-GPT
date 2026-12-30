@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -80,50 +82,52 @@ func frame(p net.Conn, op byte, str string) error {
 
 type exchange struct{ want, reply string }
 
+func serveFixture(r net.Conn, steps []exchange, done chan<- error) {
+	defer r.Close()
+	if e := handshake(r); e != nil {
+		done <- e
+		return
+	}
+	for _, step := range steps {
+		if step.want == "" {
+			if e := frame(r, 129, step.reply); e != nil {
+				done <- e
+				return
+			}
+			continue
+		}
+		_, b, e := nextFrame(r)
+		if e != nil {
+			done <- e
+			return
+		}
+		var req struct {
+			ID     int
+			Method string
+		}
+		if json.Unmarshal(b, &req) != nil || step.want != req.Method {
+			done <- fmt.Errorf("want %s, got %s", step.want, req.Method)
+			return
+		}
+		if step.reply == "" {
+			continue
+		}
+		reply := fmt.Sprintf(`{"id":%d,"result":%s}`, req.ID, step.reply)
+		if e = frame(r, 129, reply); e != nil {
+			done <- e
+			return
+		}
+	}
+	done <- nil
+}
+
 func scripted(t *testing.T, steps []exchange) ([]Update, error) {
 	t.Helper()
 	l, r := net.Pipe()
 	defer l.Close()
 	r.SetDeadline(time.Now().Add(4 * time.Second))
 	done := make(chan error, 1)
-	go func() {
-		defer r.Close()
-		if e := handshake(r); e != nil {
-			done <- e
-			return
-		}
-		for _, step := range steps {
-			if step.want == "" {
-				if e := frame(r, 129, step.reply); e != nil {
-					done <- e
-					return
-				}
-				continue
-			}
-			_, b, e := nextFrame(r)
-			if e != nil {
-				done <- e
-				return
-			}
-			var req struct {
-				ID     int
-				Method string
-			}
-			if json.Unmarshal(b, &req) != nil || step.want != req.Method {
-				done <- fmt.Errorf("want %s, got %s", step.want, req.Method)
-				return
-			}
-			if step.reply == "" {
-				continue
-			}
-			reply := fmt.Sprintf(`{"id":%d,"result":%s}`, req.ID, step.reply)
-			if e = frame(r, 129, reply); e != nil {
-				done <- e
-				return
-			}
-		}
-		done <- nil
-	}()
+	go serveFixture(r, steps, done)
 	ws, e := upgrade(l, "localhost")
 	if e != nil {
 		t.Fatal(e)
@@ -232,6 +236,109 @@ func TestRejectOversize(t *testing.T) {
 	go func() { defer r.Close(); r.Write([]byte{129, 127, 0, 0, 0, 1, 0, 0, 0, 0}) }()
 	s := Socket{Conn: l, r: bufio.NewReader(l)}
 	if _, e := s.read(); e != ErrProtocol {
+		t.Fatal(e)
+	}
+}
+
+func TestUnavailableIsNotZero(t *testing.T) {
+	var snap Snapshot
+	if parseLimits([]byte(`{"rateLimits":{"primary":{"usedPercent":101},"secondary":{"usedPercent":null}}}`), &snap) ||
+		parseUsage([]byte(`{"summary":{},"dailyUsageBuckets":[{"startDate":"2025-02-29","tokens":7}]}`), &snap) {
+		t.Fatal("invented metrics for an absent window or invalid date")
+	}
+	if !parseUsage([]byte(`{"summary":{"currentStreakDays":0,"lifetimeTokens":0}}`), &snap) ||
+		snap.Streak == nil || *snap.Streak != 0 || snap.Lifetime == nil || *snap.Lifetime != 0 {
+		t.Fatal("explicit zeros were discarded")
+	}
+}
+
+func TestNoServerStartsWhenMissing(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	t.Setenv("PULSE_CODEX_SOCKET", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if ws, e := Dial(ctx, 0); ws != nil || e != ErrMissing {
+		t.Fatalf("expected a missing socket, got %v", e)
+	}
+	if items, e := os.ReadDir(home); e != nil || len(items) > 0 {
+		t.Fatal("touched the empty profile")
+	}
+}
+
+func TestCancelInterruptsIdleConnection(t *testing.T) {
+	l, r := net.Pipe()
+	defer r.Close()
+	ws := &Socket{Conn: l, r: bufio.NewReader(l)}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Watch(ctx, ws, nil, false, func(Update) {}) }()
+	r.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, _, e := nextFrame(r); e != nil {
+		t.Fatal(e)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("an idle read blocked cancellation")
+	}
+}
+
+func TestLocalTransport(t *testing.T) {
+	t.Run("local TCP", func(t *testing.T) { checkTransport(t, "tcp4", "127.0.0.1:0") })
+	t.Run("control socket", func(t *testing.T) {
+		// The Windows AF_UNIX path is limited to 108 bytes, including NUL.
+		dir, e := os.MkdirTemp(".", ".p")
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer os.Remove(dir)
+		p, e := filepath.Abs(filepath.Join(dir, "s"))
+		if e != nil {
+			t.Fatal(e)
+		}
+		if len(p) > 107 {
+			t.Skip("test checkout exceeds AF_UNIX path limit")
+		}
+		t.Setenv("PULSE_CODEX_SOCKET", p)
+		checkTransport(t, "unix", p)
+	})
+}
+func checkTransport(t *testing.T, network, address string) {
+	t.Helper()
+	ln, e := net.Listen(network, address)
+	if e != nil {
+		t.Skipf("local transport unavailable: %v", e)
+	}
+	defer ln.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	server := make(chan error, 1)
+	go func() {
+		r, e := ln.Accept()
+		if e != nil {
+			server <- e
+			return
+		}
+		r.SetDeadline(time.Now().Add(4 * time.Second))
+		serveFixture(r, sequence(), server)
+	}()
+	port := 0
+	if network == "tcp4" {
+		port = ln.Addr().(*net.TCPAddr).Port
+	}
+	s, e := Dial(ctx, port)
+	if e != nil {
+		t.Fatal(e)
+	}
+	var latest Update
+	_ = Watch(ctx, s, nil, false, func(u Update) { latest = u })
+	if latest.State != Live || latest.Snapshot.Streak == nil || *latest.Snapshot.Streak != 13 ||
+		len(latest.Snapshot.Limits) != 2 || len(latest.Snapshot.Days) != 2 {
+		t.Fatal("missing or incorrect snapshot from local test endpoint")
+	}
+	if e = <-server; e != nil {
 		t.Fatal(e)
 	}
 }
